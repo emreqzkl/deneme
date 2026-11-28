@@ -1,0 +1,513 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Lotus Buketi 3D</title>
+<style>
+:root { box-sizing: border-box; }
+html, body {
+  margin: 0;
+  height: 100%;
+  background: #17191d;
+  overflow: hidden;
+}
+canvas {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100vh;
+  touch-action: none;
+  cursor: grab;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-tap-highlight-color: transparent;
+}
+canvas.dragging { cursor: grabbing; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+
+const BG = '#17191d';
+const CAM_D = 300;
+const RAMP = ['·', '░', '▒', '▓', '█'];
+const BASE = [0, 42, 0];
+const LX = -0.35, LY = -0.55, LZ = -0.75;
+const LL = Math.hypot(LX, LY, LZ);
+const LIGHT = [LX / LL, LY / LL, LZ / LL];
+
+const HEADS = [
+  { az: 0.0, tl: 0.10, len: 84, ph: 0.0, sc: 1.00 },
+  { az: 0.7, tl: 0.30, len: 76, ph: 1.1, sc: 0.90 },
+  { az: 1.4, tl: 0.18, len: 90, ph: 2.2, sc: 1.05 },
+  { az: 2.1, tl: 0.42, len: 80, ph: 3.3, sc: 0.95 },
+  { az: 2.8, tl: 0.25, len: 88, ph: 4.4, sc: 1.00 },
+  { az: 3.5, tl: 0.36, len: 74, ph: 5.5, sc: 0.88 },
+  { az: 4.2, tl: 0.14, len: 86, ph: 0.4, sc: 1.00 },
+  { az: 4.9, tl: 0.32, len: 78, ph: 1.6, sc: 0.92 },
+  { az: 5.6, tl: 0.22, len: 92, ph: 2.8, sc: 1.02 }
+];
+
+let W = 0, H = 0, dpr = 1, minDim = 1;
+let cols = 0, rows = 0, cellW = 8, cellH = 12, fontPx = 12, FONT = '';
+let cx = 0, cy = 0, Sz = 1;
+let zBuf, chBuf, colBuf;
+let stars = [];
+let yaw = 0.4, pitch = -0.2, vyaw = 0, vpitch = 0, zoom = 1;
+let sY = 0, cY = 1, sP = 0, cP = 1;
+let dragging = false, lastX = 0, lastY = 0, pinchDist = 0, lastTapT = 0, lastTapX = 0, lastTapY = 0;
+const pointers = new Map();
+
+function clamp(v, a, b) { return Math.max(a, Math.min(b, v)); }
+function rng(seed) {
+  let s = seed;
+  return () => { s = (s * 16807) % 2147483647; return (s - 1) / 2147483646; };
+}
+function add(a, b) { return [a[0] + b[0], a[1] + b[1], a[2] + b[2]]; }
+function sub(a, b) { return [a[0] - b[0], a[1] - b[1], a[2] - b[2]]; }
+function scale(a, k) { return [a[0] * k, a[1] * k, a[2] * k]; }
+function dot(a, b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
+function cross(a, b) {
+  return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+}
+function len(a) { return Math.hypot(a[0], a[1], a[2]); }
+function norm(a) {
+  const l = len(a);
+  return l < 1e-9 ? [0, 0, 0] : [a[0] / l, a[1] / l, a[2] / l];
+}
+function bez(A, C, B, u) {
+  const v = 1 - u;
+  return [
+    v * v * A[0] + 2 * v * u * C[0] + u * u * B[0],
+    v * v * A[1] + 2 * v * u * C[1] + u * u * B[1],
+    v * v * A[2] + 2 * v * u * C[2] + u * u * B[2]
+  ];
+}
+
+function setRot() {
+  sY = Math.sin(yaw); cY = Math.cos(yaw);
+  sP = Math.sin(pitch); cP = Math.cos(pitch);
+}
+function rotV(v) {
+  const x1 = v[0] * cY + v[2] * sY;
+  const z1 = -v[0] * sY + v[2] * cY;
+  const y1 = v[1] * cP - z1 * sP;
+  const z2 = v[1] * sP + z1 * cP;
+  return [x1, y1, z2];
+}
+
+function matColor(mat, lum, br) {
+  switch (mat) {
+    case 0: return `hsl(208, 95%, ${16 + 60 * lum * br}%)`;
+    case 1: return `hsl(172, 45%, ${12 + 42 * lum}%)`;
+    case 2: return `hsl(195, 35%, ${20 + 40 * lum}%)`;
+    case 3: return `hsl(216, 70%, ${9 + 26 * lum}%)`;
+    case 4: return `hsl(190, 100%, ${62 + 28 * lum}%)`;
+    case 6: return `hsl(210, 85%, ${40 + 38 * lum}%)`;
+  }
+  return '#fff';
+}
+
+function plot(P, n, mat, br) {
+  const q = rotV(P);
+  const depth = q[2] + CAM_D;
+  if (depth <= 5) return;
+  const k = CAM_D / depth;
+  const col = Math.floor((cx + q[0] * Sz * k) / cellW);
+  const row = Math.floor((cy + q[1] * Sz * k) / cellH);
+  if (col < 0 || row < 0 || col >= cols || row >= rows) return;
+  const idx = row * cols + col;
+  if (q[2] >= zBuf[idx]) return;
+  const rn = rotV(n);
+  const ln = Math.abs(rn[0] * LIGHT[0] + rn[1] * LIGHT[1] + rn[2] * LIGHT[2]);
+  const lum = 0.22 + 0.78 * ln;
+  zBuf[idx] = q[2];
+  chBuf[idx] = RAMP[Math.min(RAMP.length - 1, Math.floor(lum * RAMP.length))];
+  colBuf[idx] = matColor(mat, lum, br);
+}
+
+function resize() {
+  W = window.innerWidth;
+  H = window.innerHeight;
+  dpr = window.devicePixelRatio || 1;
+  canvas.width = Math.floor(W * dpr);
+  canvas.height = Math.floor(H * dpr);
+  canvas.style.width = W + 'px';
+  canvas.style.height = H + 'px';
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  minDim = Math.min(W, H);
+  fontPx = Math.max(4, Math.min(7, Math.floor(minDim / 135)));
+  FONT = fontPx + 'px ui-monospace, Menlo, Consolas, "DejaVu Sans Mono", monospace';
+  ctx.font = FONT;
+  cellW = ctx.measureText('M').width;
+  cellH = fontPx;
+  cols = Math.max(20, Math.floor(W / cellW));
+  rows = Math.max(12, Math.floor(H / cellH));
+  const N = cols * rows;
+  zBuf = new Float32Array(N);
+  chBuf = new Array(N);
+  colBuf = new Array(N);
+  cx = cols * cellW / 2;
+  cy = rows * cellH / 2 + minDim * 0.06;
+
+  const r = rng(42);
+  stars = [];
+  const ns = Math.floor(N / 60);
+  for (let i = 0; i < ns; i++) {
+    stars.push({
+      x: Math.floor(r() * cols), y: Math.floor(r() * rows),
+      ph: r() * Math.PI * 2, f: 0.8 + r() * 2.4, big: r() < 0.06
+    });
+  }
+}
+
+function drawStars(t) {
+  for (const s of stars) {
+    const b = 0.5 + 0.5 * Math.sin(t * s.f + s.ph);
+    const alpha = 0.12 + 0.88 * b * b;
+    let ch;
+    if (s.big) ch = b > 0.6 ? '✦' : '✧';
+    else ch = b > 0.75 ? '+' : (b > 0.4 ? '·' : '.');
+    const idx = s.y * cols + s.x;
+    zBuf[idx] = 1e9;
+    chBuf[idx] = ch;
+    colBuf[idx] = `hsla(205, 100%, 70%, ${alpha})`;
+  }
+}
+
+function headState(hs, t) {
+  const sway = [
+    Math.sin(t * 0.8 + hs.ph) * 2.5,
+    Math.sin(t * 0.6 + hs.ph) * 1.5,
+    Math.cos(t * 0.7 + hs.ph) * 2.5
+  ];
+  const dir = [Math.sin(hs.tl) * Math.cos(hs.az), -Math.cos(hs.tl), Math.sin(hs.tl) * Math.sin(hs.az)];
+  const Hc = add(add(BASE, scale(dir, hs.len)), sway);
+  const A = norm(sub(Hc, BASE));
+  const up = Math.abs(A[1]) < 0.9 ? [0, 1, 0] : [1, 0, 0];
+  const e1 = norm(cross(A, up));
+  const e2 = cross(A, e1);
+  const bulge = [Math.sin(t * 0.5 + hs.ph) * 5, 0, Math.cos(t * 0.45 + hs.ph) * 5];
+  const C = add(scale(add(BASE, Hc), 0.5), bulge);
+  const N = 100;
+  const pts = [];
+  for (let i = 0; i <= N; i++) pts.push(bez(BASE, C, Hc, i / N));
+  return { hs, Hc, A, e1, e2, pts, N };
+}
+
+function drawStem(S) {
+  const N = S.N, pts = S.pts;
+  for (let i = 0; i <= N; i++) {
+    const T = norm(sub(pts[Math.min(i + 1, N)], pts[Math.max(i - 1, 0)]));
+    let s1 = cross(T, [0, 0, 1]);
+    if (len(s1) < 1e-6) s1 = cross(T, [1, 0, 0]);
+    s1 = norm(s1);
+    const s2 = cross(T, s1);
+    for (let k = 0; k < 3; k++) {
+      const a = k * 2.094 + i * 0.3;
+      const rad = add(scale(s1, Math.cos(a)), scale(s2, Math.sin(a)));
+      plot(add(pts[i], scale(rad, 0.9)), rad, 2, 0.5);
+    }
+  }
+}
+
+function drawLeaves(S, t) {
+  const sc = S.hs.sc;
+  [[0.36, 1], [0.62, -1]].forEach(([u, side]) => {
+    const idx = Math.round(u * S.N);
+    const p = S.pts[idx];
+    const T = norm(sub(S.pts[Math.min(idx + 1, S.N)], S.pts[Math.max(idx - 1, 0)]));
+    let sd = cross(T, [0, 1, 0]);
+    if (len(sd) < 1e-6) sd = [1, 0, 0];
+    sd = norm(sd);
+    const d = norm(add(scale(sd, side * 0.85), [0, -0.55, 0]));
+    let w = norm(cross(d, T));
+    if (len(w) < 1e-6) w = sd;
+    const nrm = norm(cross(d, w));
+    const LF = 17 * sc;
+    const WF = 5.5 * sc;
+    const sway = Math.sin(t * 1.1 + S.hs.ph + side) * 1.2;
+    for (let ui = 0; ui <= 26; ui++) {
+      const uu = ui / 26;
+      const bulge = Math.pow(Math.sin(Math.PI * uu), 0.6);
+      for (let vi = 0; vi <= 12; vi++) {
+        const vv = -1 + 2 * vi / 12;
+        const P = add(
+          add(p, scale(d, LF * uu + sway * uu)),
+          add(scale(w, vv * WF * bulge), scale(nrm, 0.3 * WF * vv * vv * Math.sin(Math.PI * uu)))
+        );
+        const n = norm(add(nrm, scale(w, 0.9 * vv)));
+        plot(P, n, 1, 0.6);
+      }
+    }
+  });
+}
+
+function petalFrame(Hc, A, e1, e2, spec) {
+  const d = norm(add(
+    scale(A, Math.cos(spec.tl)),
+    scale(add(scale(e1, Math.cos(spec.phi)), scale(e2, Math.sin(spec.phi))), Math.sin(spec.tl))
+  ));
+  let sd = norm(cross(d, A));
+  if (len(sd) < 1e-6) sd = e1;
+  return { d, sd, Hc, A, spec, n0: norm(cross(d, sd)) };
+}
+
+function petalPoint(F, u, v) {
+  const s = F.spec;
+  const w = s.wid * Math.pow(Math.sin(Math.PI * u), 0.7);
+  return add(
+    add(F.Hc, scale(F.d, s.len * u)),
+    add(scale(F.sd, v * w), scale(F.A, s.curl * v * v * u))
+  );
+}
+
+function drawHead(S) {
+  const sc = S.hs.sc;
+  const PETALS = [];
+  for (let k = 0; k < 5; k++) {
+    PETALS.push({ phi: k * 1.2566, tl: 0.95, len: 24 * sc, wid: 9 * sc, curl: 7 * sc, br: 0.5 });
+  }
+  for (let k = 0; k < 4; k++) {
+    PETALS.push({ phi: 0.785 + k * 1.5708, tl: 0.42, len: 19 * sc, wid: 7 * sc, curl: 5 * sc, br: 0.9 });
+  }
+  for (const spec of PETALS) {
+    const F = petalFrame(S.Hc, S.A, S.e1, S.e2, spec);
+    for (let ui = 0; ui <= 26; ui++) {
+      const u = ui / 26;
+      for (let vi = 0; vi <= 12; vi++) {
+        const v = -1 + 2 * vi / 12;
+        const P = petalPoint(F, u, v);
+        const n = norm(add(F.n0, scale(F.sd, 0.9 * v)));
+        plot(P, n, 0, spec.br);
+      }
+    }
+  }
+
+  for (let i = 0; i <= 8; i++) {
+    const tt = i / 8;
+    const r = (1.5 + 4.5 * tt) * sc;
+    for (let j = 0; j < 16; j++) {
+      const th = j / 16 * Math.PI * 2;
+      const ring = add(scale(S.e1, Math.cos(th)), scale(S.e2, Math.sin(th)));
+      const P = add(S.Hc, add(scale(S.A, -7 * sc * (1 - tt)), scale(ring, r)));
+      plot(P, ring, 3, 0.5);
+    }
+  }
+
+  for (let i = 0; i < 12; i++) {
+    const th = i / 12 * Math.PI * 2;
+    for (let j = 0; j < 8; j++) {
+      const ph2 = (j + 0.5) / 8 * Math.PI;
+      const q = add(
+        add(scale(S.e1, Math.sin(ph2) * Math.cos(th)), scale(S.e2, Math.sin(ph2) * Math.sin(th))),
+        scale(S.A, Math.cos(ph2))
+      );
+      const P = add(S.Hc, add(scale(S.A, 3 * sc), scale(q, 2.4 * sc)));
+      plot(P, q, 4, 0.7);
+    }
+  }
+}
+
+function drawBow(states) {
+  const ps = states.map((S) => S.pts[20]);
+  const bx = ps.reduce((s, p) => s + p[0], 0) / ps.length;
+  const by = ps.reduce((s, p) => s + p[1], 0) / ps.length;
+  const bz = ps.reduce((s, p) => s + p[2], 0) / ps.length;
+  let R = 0;
+  for (const p of ps) R = Math.max(R, Math.hypot(p[0] - bx, p[2] - bz));
+  R += 2.5;
+
+  const rows = [-4, -3, -2, -1, 0, 1, 2, 3, 4];
+  for (let k = 0; k < 72; k++) {
+    const a = k / 72 * Math.PI * 2;
+    const rad = [Math.cos(a), 0, Math.sin(a)];
+    const n = norm(add(rad, [0, -0.25, 0]));
+    for (const yy of rows) {
+      const taper = 1 - 0.35 * (yy + 4) / 8;
+        plot([bx + rad[0] * R * taper, by + yy, bz + rad[2] * R * taper], n, 6, 0.9);
+    }
+  }
+
+  const knot = [bx, by + 1, bz - R - 1.5];
+  for (let i = 0; i < 8; i++) {
+    const th = i / 8 * Math.PI * 2;
+    for (let j = 0; j < 6; j++) {
+      const ph2 = (j + 0.5) / 6 * Math.PI;
+      const q = [Math.sin(ph2) * Math.cos(th), Math.cos(ph2), Math.sin(ph2) * Math.sin(th)];
+      plot(add(knot, scale(q, 2.8)), q, 6, 1);
+    }
+  }
+
+  const L = 17;
+  for (const sg of [-1, 1]) {
+    const d = norm([sg * 0.95, -0.35, 0.2]);
+    const q = norm(sub([0, -1, 0], scale(d, dot([0, -1, 0], d))));
+    const center = add(knot, scale(d, L * 0.5));
+    const planeN = norm(cross(d, q));
+    for (let k = 0; k < 48; k++) {
+      const a = k / 48 * Math.PI * 2;
+      const ca = Math.cos(a), sa = Math.sin(a);
+      const P0 = add(center, add(scale(d, L * 0.5 * ca), scale(q, L * 0.28 * sa)));
+      const T = norm(add(scale(d, -L * 0.5 * sa), scale(q, L * 0.28 * ca)));
+      const across = norm(cross(T, planeN));
+      for (let w = -3; w <= 3; w++) {
+        const wv = w * 0.6;
+        const P = add(P0, scale(across, wv));
+        const n = norm(add(planeN, scale(across, wv * 0.4)));
+        plot(P, n, 6, 0.95);
+      }
+    }
+  }
+
+  for (const sg of [-1, 1]) {
+    const tdir = norm([sg * 0.35, 1, 0.15]);
+    const across = norm(cross(tdir, [0, 0, 1]));
+    for (let j = 0; j <= 24; j++) {
+      const center = add(knot, scale(tdir, j * 1.1));
+      const wid = 2.0 * (1 - j / 30) + 0.4;
+      for (let w = -2; w <= 2; w++) {
+        const P = add(center, scale(across, w * wid * 0.5));
+        plot(P, [0, 0, -1], 6, 0.85);
+      }
+    }
+  }
+}
+
+function drawBouquet(t) {
+  const states = HEADS.map((hs) => headState(hs, t));
+  for (const S of states) {
+    drawStem(S);
+    drawLeaves(S, t);
+    drawHead(S);
+  }
+  drawBow(states);
+}
+
+function drawFrame(t) {
+  zBuf.fill(Infinity);
+  chBuf.fill(null);
+  colBuf.fill(null);
+  drawStars(t);
+  drawBouquet(t);
+}
+
+function render() {
+  ctx.fillStyle = BG;
+  ctx.fillRect(0, 0, W, H);
+  ctx.font = FONT;
+  ctx.textBaseline = 'top';
+  for (let i = 0; i < chBuf.length; i++) {
+    const ch = chBuf[i];
+    if (ch === null) continue;
+    const r = Math.floor(i / cols);
+    const c = i - r * cols;
+    ctx.fillStyle = colBuf[i];
+    ctx.fillText(ch, c * cellW, r * cellH);
+  }
+}
+
+function resetView() {
+  yaw = 0.4;
+  pitch = -0.2;
+  vyaw = 0;
+  vpitch = 0;
+  zoom = 1;
+}
+
+function pinchDistance() {
+  const v = [...pointers.values()];
+  return Math.hypot(v[0].x - v[1].x, v[0].y - v[1].y);
+}
+
+canvas.addEventListener('pointerdown', (e) => {
+  canvas.setPointerCapture(e.pointerId);
+  pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (pointers.size === 1) {
+    const now = performance.now();
+    if (now - lastTapT < 300 && Math.hypot(e.clientX - lastTapX, e.clientY - lastTapY) < 30) {
+      resetView();
+      lastTapT = 0;
+    } else {
+      lastTapT = now;
+      lastTapX = e.clientX;
+      lastTapY = e.clientY;
+    }
+    dragging = true;
+    lastX = e.clientX;
+    lastY = e.clientY;
+    vyaw = 0;
+    vpitch = 0;
+    canvas.classList.add('dragging');
+  } else if (pointers.size === 2) {
+    pinchDist = pinchDistance();
+    dragging = true;
+  }
+});
+
+canvas.addEventListener('pointermove', (e) => {
+  if (!pointers.has(e.pointerId)) return;
+  pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (pointers.size === 1) {
+    const dx = e.clientX - lastX;
+    const dy = e.clientY - lastY;
+    lastX = e.clientX;
+    lastY = e.clientY;
+    yaw -= dx * 0.008;
+    pitch += dy * 0.006;
+    vyaw = -dx * 0.008;
+    vpitch = dy * 0.006;
+  } else if (pointers.size === 2) {
+    const d = pinchDistance();
+    if (pinchDist > 0) zoom = clamp(zoom * d / pinchDist, 0.4, 2.5);
+    pinchDist = d;
+  }
+});
+
+function endPointer(e) {
+  pointers.delete(e.pointerId);
+  if (pointers.size === 0) {
+    dragging = false;
+    canvas.classList.remove('dragging');
+  } else if (pointers.size === 1) {
+    const p = [...pointers.values()][0];
+    lastX = p.x;
+    lastY = p.y;
+  }
+  pinchDist = 0;
+}
+canvas.addEventListener('pointerup', endPointer);
+canvas.addEventListener('pointercancel', endPointer);
+
+canvas.addEventListener('wheel', (e) => {
+  e.preventDefault();
+  zoom = clamp(zoom * (e.deltaY > 0 ? 0.94 : 1.06), 0.4, 2.5);
+}, { passive: false });
+
+function frame(ms) {
+  const t = ms / 1000;
+  if (!dragging) {
+    yaw += vyaw;
+    pitch += vpitch;
+    vyaw *= 0.92;
+    vpitch *= 0.92;
+    yaw += 0.004;
+  }
+  pitch = clamp(pitch, -1.3, 1.3);
+  Sz = minDim * 0.005 * zoom;
+  setRot();
+  drawFrame(t);
+  render();
+  requestAnimationFrame(frame);
+}
+
+window.addEventListener('resize', resize);
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
